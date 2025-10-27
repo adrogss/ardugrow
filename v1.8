@@ -1,0 +1,847 @@
+#include <Wire.h>
+#include <DHT.h>
+#include <RTClib.h>
+#include <LiquidCrystal_I2C.h>
+#include <avr/wdt.h>
+#include <avr/io.h>
+#include <EEPROM.h>
+
+// PINES
+const int relayExtractor = 2;
+const int relayIntractor = 3; 
+const int relayCalefactor = 4;
+const int relayHumificador = 5;
+const int relayLampara1 = 7; // LED
+const int relayLampara2 = 8; // LED adicional
+const int relayBocina = 6;
+const int relayVentiladores = 11; // Ventiladores de circulación
+
+const int pinMQ2 = A0;
+const int pinReset = 10; // Botón reset alarma
+
+// DHT
+#define DHTPIN 9
+#define DHTTYPE DHT22
+DHT dht(DHTPIN, DHTTYPE);
+
+// Constantes para DHT
+const float DHT_TOLERANCIA_TEMP = 0.5; // ±0.5°C
+const float DHT_TOLERANCIA_HUM = 1.0;  // ±1.0%
+
+// RTC
+RTC_DS1307 rtc;
+
+// Estados de lámparas
+bool lampara1On = false;
+bool lampara2On = false; // LED adicional
+
+// Parámetros de temperatura y humedad
+const float temperaturaMin = 18.0;
+const float temperaturaApagarCalefactor = 21.0;
+const float humedadMin = 40.0;
+const float humedadOff = 45.0;
+
+// Control de calefactor
+bool calefactorEncendido = false;
+
+// Control de extractores por TEMPERATURA (cuando luz ON)
+const float tempExtractoresOn = 24.0;   // Encender extractores si temp >= 24°C
+const float tempExtractoresOff = 19.0;  // Apagar extractores si temp <= 19°C
+bool extractoresEncendidosPorTemp = false;
+
+// Control de extractores por HUMEDAD (cuando luz OFF)
+const float umbralHumedadOn = 60.0;     // Encender si humedad >= 60%
+const float umbralHumedadOff = 50.0;    // Apagar si humedad <= 50%
+bool extractoresEncendidosPorHumedad = false;
+
+// Ciclo 27h -> usamos segundos para modulo
+const unsigned long duracionCiclo = 27UL * 3600UL; // s
+const unsigned long duracionEncendido = 13UL * 3600UL; // s
+const unsigned long duracionApagado = 14UL * 3600UL; // s
+
+// EEPROM addresses para persistencia del ciclo
+const int EEPROM_ADDR_TIMESTAMP = 0;  // 4 bytes para uint32_t (inicio del ciclo)
+const int EEPROM_ADDR_ESTADO = 4;     // 1 byte para bool (luz ON/OFF)
+const int EEPROM_ADDR_VALIDO = 5;     // 1 byte para validar datos
+
+uint32_t timestampInicioCiclo = 0;  // Timestamp Unix del inicio del ciclo de 27h
+bool estadoCicloRecuperado = false;
+
+// Secuencia tiempos (ms)
+const unsigned long preOnMs = 5000UL;       // 5s pre-on
+const unsigned long tiempoDelayExtractores = 5000UL; // 5s desde extractores a LED
+const unsigned long tiempoDelayLED = 10000UL;       // 10s desde LED 1 a LED 2
+
+// LCD
+LiquidCrystal_I2C lcd(0x3F,16,2);
+
+// DHT timing y recuperación mejorada
+unsigned long lastDHTreadMs = 0;
+const unsigned long intervaloDHT = 2500UL; // 2.5s entre lecturas
+float ultimaTemperatura = NAN;
+float ultimaHumedad = NAN;
+int repetidasDHT = 0;
+const int maxFallosDHT = 40; // Muy tolerante: 40 fallos = 100 segundos
+unsigned long tiempoInicioSistema = 0;
+const unsigned long periodoGraciaInicial = 25000UL; // 25s de gracia al inicio
+int intentosReinicioTotal = 0;
+const int maxIntentosReinicio = 5;
+unsigned long ultimoReinicioCompletoDHT = 0;
+const unsigned long intervaloReinicioCompleto = 30000UL; // Reinicio completo cada 30s si falla
+
+// Secuencia state
+enum EstadoLamparas { ST_IDLE, ST_PREON, ST_EXTRACTORES_ON, ST_LED_ON, ST_READY };
+EstadoLamparas estadoLamparas = ST_IDLE;
+unsigned long tExtractorOnMs = 0;
+unsigned long tLedOnMs = 0;
+bool lamparasEncendidas = false;
+
+// Variables para validación del RTC
+bool rtcValidadoInicio = false;
+
+// =========================================
+// FUNCIÓN PARA VERIFICAR RAM LIBRE
+// =========================================
+int freeRam() {
+  extern int __heap_start, *__brkval;
+  int v;
+  return (int)&v - (__brkval == 0 ? (int)&__heap_start : (int)__brkval);
+}
+
+// =========================================
+// EEPROM - PERSISTENCIA DEL CICLO
+// =========================================
+void recuperarEstadoCiclo() {
+  byte valido = EEPROM.read(EEPROM_ADDR_VALIDO);
+  
+  if(valido != 0xAA) {
+    // Primera vez - calcular inicio para que luces prendan a las 11:00 AM
+    Serial.println(F("EEPROM vacía - configurando ciclo para 11:00 AM"));
+    if(rtc.isrunning()) {
+      DateTime now = rtc.now();
+      
+      // Calcular timestamp de hoy a las 11:00:00 AM
+      DateTime hoy11am(now.year(), now.month(), now.day(), 11, 0, 0);
+      uint32_t timestamp11am = hoy11am.unixtime();
+      
+      // Si ya pasaron las 11 AM de hoy, usar mañana
+      if(now.hour() >= 11) {
+        timestamp11am += 86400; // +1 día
+      }
+      
+      // timestampInicioCiclo debe ser ese momento
+      timestampInicioCiclo = timestamp11am;
+      
+      EEPROM.put(EEPROM_ADDR_TIMESTAMP, timestampInicioCiclo);
+      EEPROM.write(EEPROM_ADDR_VALIDO, 0xAA);
+      
+      Serial.print(F("Ciclo configurado - Primer encendido: "));
+      DateTime primeraLuz(timestampInicioCiclo);
+      Serial.print(primeraLuz.day());
+      Serial.print(F("/"));
+      Serial.print(primeraLuz.month());
+      Serial.print(F(" "));
+      Serial.print(primeraLuz.hour());
+      Serial.print(F(":"));
+      if(primeraLuz.minute() < 10) Serial.print('0');
+      Serial.println(primeraLuz.minute());
+      
+      // Calcular cuánto falta
+      uint32_t ahora = now.unixtime();
+      if(timestampInicioCiclo > ahora) {
+        unsigned long falta = timestampInicioCiclo - ahora;
+        Serial.print(F("Faltan "));
+        Serial.print(falta / 3600);
+        Serial.print(F("h "));
+        Serial.print((falta % 3600) / 60);
+        Serial.println(F("m para encender"));
+      }
+    }
+    return;
+  }
+
+  // Recuperar timestamp del inicio del ciclo
+  EEPROM.get(EEPROM_ADDR_TIMESTAMP, timestampInicioCiclo);
+  
+  Serial.print(F("Ciclo recuperado - Inicio: "));
+  Serial.println(timestampInicioCiclo);
+  
+  if(rtc.isrunning()) {
+    DateTime now = rtc.now();
+    uint32_t ahora = now.unixtime();
+    
+    // Calcular posición en el ciclo de 27h
+    if(ahora >= timestampInicioCiclo) {
+      unsigned long tiempoTranscurrido = ahora - timestampInicioCiclo;
+      unsigned long posicionEnCiclo = tiempoTranscurrido % duracionCiclo;
+      
+      Serial.print(F("Tiempo desde inicio: "));
+      Serial.print(tiempoTranscurrido / 3600);
+      Serial.println(F("h"));
+      Serial.print(F("Posicion en ciclo actual: "));
+      Serial.print(posicionEnCiclo / 3600);
+      Serial.print(F("h "));
+      Serial.print((posicionEnCiclo % 3600) / 60);
+      Serial.println(F("m"));
+      
+      // Determinar si debería estar ON u OFF
+      if(posicionEnCiclo < duracionEncendido) {
+        Serial.println(F("Recuperando en ciclo ON"));
+        unsigned long restanteON = duracionEncendido - posicionEnCiclo;
+        Serial.print(F("Restan "));
+        Serial.print(restanteON / 3600);
+        Serial.println(F("h de luz"));
+      } else {
+        Serial.println(F("Recuperando en ciclo OFF"));
+        unsigned long restanteOFF = duracionCiclo - posicionEnCiclo;
+        Serial.print(F("Restan "));
+        Serial.print(restanteOFF / 3600);
+        Serial.println(F("h hasta encender"));
+      }
+    } else {
+      // Todavía no llegó el primer encendido
+      unsigned long falta = timestampInicioCiclo - ahora;
+      Serial.print(F("Ciclo aún no inició - Faltan "));
+      Serial.print(falta / 3600);
+      Serial.print(F("h "));
+      Serial.print((falta % 3600) / 60);
+      Serial.println(F("m"));
+    }
+  }
+}
+
+void setup() {
+  // ==========================================
+  // CRÍTICO: DESHABILITAR WATCHDOG AL INICIO
+  // ==========================================
+  wdt_disable();
+  MCUSR = 0;
+  
+  Serial.begin(115200);
+  Serial.println(F("SUPERCYCLE - Iniciando..."));
+
+  Wire.begin();
+
+  // ==========================================
+  // INICIALIZACIÓN RTC CON VALIDACIÓN
+  // ==========================================
+  if (!rtc.begin()) {
+    Serial.println(F("No se pudo encontrar RTC"));
+    rtcValidadoInicio = false;
+  } else {
+    delay(100); // Estabilización del RTC
+    
+    if (!rtc.isrunning()) {
+      Serial.println(F("RTC no está corriendo!"));
+      rtcValidadoInicio = false;
+    } else {
+      DateTime now = rtc.now();
+      
+      // Validar fecha razonable
+      if (now.year() >= 2024 && now.year() <= 2030) {
+        rtcValidadoInicio = true;
+        Serial.print(F("RTC actual: "));
+        Serial.print(now.year());
+        Serial.print(F("/"));
+        Serial.print(now.month());
+        Serial.print(F("/"));
+        Serial.print(now.day());
+        Serial.print(F(" "));
+        Serial.print(now.hour());
+        Serial.print(F(":"));
+        Serial.print(now.minute());
+        Serial.print(F(":"));
+        Serial.println(now.second());
+      } else {
+        Serial.println(F("ERROR: RTC con fecha inválida"));
+        rtcValidadoInicio = false;
+      }
+    }
+  }
+
+  lcd.init();
+  lcd.backlight();
+  lcd.print(F("Iniciando..."));
+
+  pinMode(relayExtractor, OUTPUT);
+  pinMode(relayIntractor, OUTPUT);
+  pinMode(relayCalefactor, OUTPUT);
+  pinMode(relayHumificador, OUTPUT);
+  pinMode(relayLampara1, OUTPUT);
+  pinMode(relayLampara2, OUTPUT);
+  pinMode(relayBocina, OUTPUT);
+  pinMode(relayVentiladores, OUTPUT); // Ventiladores
+  pinMode(pinReset, INPUT_PULLUP);
+
+  // Apagar relays (HIGH = OFF)
+  digitalWrite(relayExtractor, HIGH);
+  digitalWrite(relayIntractor, HIGH);
+  digitalWrite(relayCalefactor, HIGH);
+  digitalWrite(relayHumificador, HIGH);
+  digitalWrite(relayLampara1, HIGH);
+  digitalWrite(relayLampara2, HIGH);
+  digitalWrite(relayBocina, HIGH);
+  digitalWrite(relayVentiladores, HIGH); // Ventiladores OFF
+
+  // Recuperar estado del ciclo desde EEPROM ANTES de inicializar DHT
+  recuperarEstadoCiclo();
+
+  // CRÍTICO: Inicialización completa del DHT con power cycle
+  Serial.println(F("Reiniciando DHT..."));
+  lcd.setCursor(0, 1);
+  lcd.print(F("DHT reset...    "));
+  
+  // Desconectar completamente el DHT (simular desenchufar)
+  pinMode(DHTPIN, OUTPUT);
+  digitalWrite(DHTPIN, LOW);
+  delay(1000); // 1 segundo en LOW para "apagar" el sensor
+  
+  // "Encender" de nuevo
+  digitalWrite(DHTPIN, HIGH);
+  delay(500);
+  
+  // Configurar como entrada con pullup
+  pinMode(DHTPIN, INPUT_PULLUP);
+  delay(1000);
+  
+  // Enviar señal de START según datasheet DHT22
+  pinMode(DHTPIN, OUTPUT);
+  digitalWrite(DHTPIN, LOW);
+  delay(18); // DHT22 requiere >1ms, usamos 18ms
+  digitalWrite(DHTPIN, HIGH);
+  delayMicroseconds(40);
+  pinMode(DHTPIN, INPUT_PULLUP);
+  delay(500);
+  
+  // Inicializar librería
+  dht.begin();
+  
+  // Esperar estabilización LARGA post-watchdog
+  lcd.setCursor(0, 1);
+  lcd.print(F("DHT espera...   "));
+  delay(2000);
+  
+  // Intentos de lectura inicial con timeouts
+  bool dhtOK = false;
+  for(int i = 0; i < 10; i++) {
+    lcd.setCursor(0, 1);
+    lcd.print(F("DHT test "));
+    lcd.print(i+1);
+    lcd.print(F("/10  "));
+    
+    float t = dht.readTemperature();
+    float h = dht.readHumidity();
+    
+    Serial.print(F("Intento DHT #"));
+    Serial.print(i+1);
+    Serial.print(F(": T="));
+    Serial.print(t);
+    Serial.print(F(" H="));
+    Serial.println(h);
+    
+    if(!isnan(t) && !isnan(h) && t > -40 && t < 80 && h > 0 && h <= 100) {
+      ultimaTemperatura = t;
+      ultimaHumedad = h;
+      dhtOK = true;
+      Serial.println(F("DHT OK!"));
+      lcd.setCursor(0, 1);
+      lcd.print(F("DHT OK!         "));
+      delay(1000);
+      break;
+    }
+    
+    // Entre intentos, reset suave
+    if(i < 9) {
+      pinMode(DHTPIN, OUTPUT);
+      digitalWrite(DHTPIN, HIGH);
+      delay(100);
+      pinMode(DHTPIN, INPUT_PULLUP);
+      delay(2500); // Esperar más entre intentos
+    }
+  }
+  
+  if(!dhtOK) {
+    Serial.println(F("ADVERTENCIA: DHT no respondió en setup"));
+    lcd.setCursor(0, 1);
+    lcd.print(F("DHT sin datos   "));
+    delay(2000);
+  }
+
+  tiempoInicioSistema = millis();
+  
+  // ==========================================
+  // HABILITAR WATCHDOG AL FINAL DEL SETUP
+  // ==========================================
+  Serial.println(F("Sistema iniciado - WDT: 4s"));
+  wdt_enable(WDTO_4S);
+}
+
+void loop() {
+  // ==========================================
+  // RESET WATCHDOG AL INICIO DEL LOOP
+  // ==========================================
+  wdt_reset();
+  
+  // Contador de seguridad - si el loop tarda más de 5 segundos, algo está mal
+  static unsigned long lastLoopTime = 0;
+  unsigned long loopStart = millis();
+  
+  if(lastLoopTime > 0 && (loopStart - lastLoopTime) > 5000) {
+    Serial.print(F("ADVERTENCIA: Loop lento - "));
+    Serial.print((loopStart - lastLoopTime) / 1000);
+    Serial.println(F("s"));
+  }
+  lastLoopTime = loopStart;
+  
+  DateTime now = rtc.now();
+  bool rtcValid = rtc.isrunning() && now.isValid();
+
+  gestionarLecturaDHT();
+  wdt_reset(); // AGREGAR aquí también
+
+  // Durante periodo de gracia, no verificar fallos
+  bool enPeriodoGracia = (millis() - tiempoInicioSistema < periodoGraciaInicial);
+  
+  if(!enPeriodoGracia && repetidasDHT >= maxFallosDHT) {
+    Serial.println(F("DHT falló demasiadas veces - preparando reset..."));
+    lcd.clear();
+    lcd.print(F("ERROR DHT"));
+    lcd.setCursor(0, 1);
+    lcd.print(F("Reiniciando..."));
+    
+    // CRÍTICO: Reset del DHT ANTES de watchdog para que arranque limpio
+    pinMode(DHTPIN, OUTPUT);
+    digitalWrite(DHTPIN, LOW);
+    delay(500);
+    digitalWrite(DHTPIN, HIGH);
+    delay(500);
+    pinMode(DHTPIN, INPUT_PULLUP);
+    
+    while(1); // Esperar watchdog
+  }
+
+  controlarCalefactor();
+  wdt_reset(); // AGREGAR
+  controlarHumidificador();
+  wdt_reset(); // AGREGAR
+  manejarAlarmasYReset();
+  wdt_reset(); // AGREGAR
+
+  controlCentralExtractoresYLamparas(rtcValid, now);
+  wdt_reset(); // AGREGAR
+  manejarExtractoresHumedad();
+  wdt_reset(); // AGREGAR
+
+  // LCD update cada 1s
+  static unsigned long lastLCD = 0;
+  if(millis() - lastLCD >= 1000UL) {
+    actualizarDisplay(rtcValid, now);
+    lastLCD = millis();
+    wdt_reset(); // AGREGAR después del LCD
+  }
+  
+  // Log de estado cada 30 segundos para debug
+  static unsigned long lastDebugLog = 0;
+  if(millis() - lastDebugLog >= 30000UL) {
+    lastDebugLog = millis();
+    Serial.print(F("VIVO - Loop: "));
+    Serial.print((millis() - loopStart));
+    Serial.print(F("ms DHT_err:"));
+    Serial.print(repetidasDHT);
+    Serial.print(F(" RTC:"));
+    Serial.print(rtcValid ? F("OK") : F("FAIL"));
+    Serial.print(F(" RAM:"));
+    Serial.println(freeRam());
+  }
+}
+
+// =========================================
+// CONTROL DE LUCES Y EXTRACTORES
+// =========================================
+void controlCentralExtractoresYLamparas(bool rtcValid, DateTime now) {
+  if(!rtcValid || timestampInicioCiclo == 0) return;
+
+  uint32_t ahora = now.unixtime();
+  
+  // Si aún no llegó el momento de iniciar el ciclo
+  if(ahora < timestampInicioCiclo) {
+    // Mantener todo apagado
+    if(lamparasEncendidas) {
+      lamparasEncendidas = false;
+      digitalWrite(relayLampara1, HIGH);
+      digitalWrite(relayLampara2, HIGH);
+      digitalWrite(relayVentiladores, HIGH); // Ventiladores OFF
+      extractoresEncendidosPorTemp = false;
+      estadoLamparas = ST_IDLE;
+      lampara1On = false;
+      lampara2On = false;
+    }
+    return;
+  }
+  
+  // Calcular posición en el ciclo de 27h
+  unsigned long tiempoTranscurrido = ahora - timestampInicioCiclo;
+  unsigned long posicionEnCiclo = tiempoTranscurrido % duracionCiclo;
+  bool deberiaEstarEncendido = (posicionEnCiclo < duracionEncendido);
+
+  // TRANSICIÓN OFF -> ON
+  if(deberiaEstarEncendido && !lamparasEncendidas) {
+    lamparasEncendidas = true;
+    tExtractorOnMs = millis();
+    estadoLamparas = ST_EXTRACTORES_ON;
+    tLedOnMs = 0;
+    digitalWrite(relayVentiladores, LOW); // Ventiladores ON junto con inicio de ciclo
+    Serial.println(F("=== CICLO ON ==="));
+    Serial.println(F("Ventiladores ON"));
+    Serial.print(F("Posicion: "));
+    Serial.print(posicionEnCiclo / 3600);
+    Serial.print(F("h "));
+    Serial.print((posicionEnCiclo % 3600) / 60);
+    Serial.println(F("m"));
+  }
+
+  // TRANSICIÓN ON -> OFF
+  if(!deberiaEstarEncendido && lamparasEncendidas) {
+    lamparasEncendidas = false;
+    digitalWrite(relayLampara1, HIGH);
+    digitalWrite(relayLampara2, HIGH);
+    digitalWrite(relayVentiladores, HIGH); // Ventiladores OFF
+    extractoresEncendidosPorTemp = false;
+    estadoLamparas = ST_IDLE;
+    tExtractorOnMs = 0;
+    tLedOnMs = 0;
+    lampara1On = false;
+    lampara2On = false;
+    Serial.println(F("=== CICLO OFF ==="));
+    Serial.println(F("Ventiladores OFF"));
+    Serial.print(F("Posicion: "));
+    Serial.print(posicionEnCiclo / 3600);
+    Serial.print(F("h "));
+    Serial.print((posicionEnCiclo % 3600) / 60);
+    Serial.println(F("m"));
+  }
+
+  // CONTROL DURANTE CICLO ON
+  if(lamparasEncendidas) {
+    unsigned long nowMs = millis();
+
+    // Extractores SOLO por temperatura cuando luz ON
+    if(!isnan(ultimaTemperatura)) {
+      if(!extractoresEncendidosPorTemp && ultimaTemperatura >= tempExtractoresOn) {
+        digitalWrite(relayExtractor, LOW);
+        digitalWrite(relayIntractor, LOW);
+        extractoresEncendidosPorTemp = true;
+        Serial.println(F("Extractores ON por temperatura"));
+      }
+      else if(extractoresEncendidosPorTemp && ultimaTemperatura <= tempExtractoresOff) {
+        digitalWrite(relayExtractor, HIGH);
+        digitalWrite(relayIntractor, HIGH);
+        extractoresEncendidosPorTemp = false;
+        Serial.println(F("Extractores OFF por temperatura"));
+      }
+    }
+
+    // Secuencia de encendido de LEDs
+    switch(estadoLamparas) {
+      case ST_EXTRACTORES_ON:
+        if(nowMs - tExtractorOnMs >= tiempoDelayExtractores) {
+          digitalWrite(relayLampara1, LOW);
+          lampara1On = true;
+          tLedOnMs = nowMs;
+          estadoLamparas = ST_LED_ON;
+          Serial.println(F("LED 1 ON"));
+        }
+        break;
+      case ST_LED_ON:
+        if(nowMs - tLedOnMs >= tiempoDelayLED) {
+          digitalWrite(relayLampara2, LOW);
+          lampara2On = true;
+          Serial.println(F("LED 2 ON"));
+          estadoLamparas = ST_READY;
+        }
+        break;
+      default:
+        break;
+    }
+  }
+}
+
+// =========================================
+// EXTRACTORES POR HUMEDAD (solo con luz OFF)
+// =========================================
+void manejarExtractoresHumedad() {
+  if(!lamparasEncendidas && !isnan(ultimaHumedad)) {
+    if(!extractoresEncendidosPorHumedad && ultimaHumedad >= umbralHumedadOn) {
+      digitalWrite(relayExtractor, LOW);
+      digitalWrite(relayIntractor, LOW);
+      extractoresEncendidosPorHumedad = true;
+      Serial.println(F("Extractores ON por humedad"));
+    }
+    else if(extractoresEncendidosPorHumedad && ultimaHumedad <= umbralHumedadOff) {
+      digitalWrite(relayExtractor, HIGH);
+      digitalWrite(relayIntractor, HIGH);
+      extractoresEncendidosPorHumedad = false;
+      Serial.println(F("Extractores OFF por humedad"));
+    }
+  } else if(lamparasEncendidas) {
+    // Cuando luz está ON, deshabilitar control por humedad
+    extractoresEncendidosPorHumedad = false;
+  }
+}
+
+// =========================================
+// DHT con recuperación software MEJORADA
+// =========================================
+void gestionarLecturaDHT() {
+  unsigned long nowMs = millis();
+  if(nowMs - lastDHTreadMs >= intervaloDHT) {
+    lastDHTreadMs = nowMs;
+
+    float temp = dht.readTemperature();
+    float hum = dht.readHumidity();
+
+    // Validar rangos razonables
+    if(!isnan(temp) && !isnan(hum) && temp > -40 && temp < 80 && hum > 0 && hum <= 100) {
+      ultimaTemperatura = temp;
+      ultimaHumedad = hum;
+      repetidasDHT = 0;
+      intentosReinicioTotal = 0;
+    } else {
+      repetidasDHT++;
+      Serial.print(F("Error DHT #"));
+      Serial.print(repetidasDHT);
+      Serial.print(F(" T="));
+      Serial.print(temp);
+      Serial.print(F(" H="));
+      Serial.println(hum);
+
+      // NIVEL 1: Reintentos inmediatos (cada 3 fallos)
+      if(repetidasDHT % 3 == 0 && repetidasDHT < 10) {
+        for(int i=0; i<2; i++) {
+          delayMicroseconds(100);
+          temp = dht.readTemperature();
+          hum = dht.readHumidity();
+          if(!isnan(temp) && !isnan(hum) && temp > -40 && temp < 80 && hum > 0 && hum <= 100) {
+            ultimaTemperatura = temp;
+            ultimaHumedad = hum;
+            repetidasDHT = 0;
+            Serial.println(F("DHT OK en reintento inmediato"));
+            return;
+          }
+        }
+      }
+
+      // NIVEL 2: Reinicio suave del pin (cada 6 fallos)
+      if(repetidasDHT % 6 == 0 && repetidasDHT < 20 && intentosReinicioTotal < maxIntentosReinicio) {
+        Serial.println(F("Reinicio suave DHT..."));
+        pinMode(DHTPIN, OUTPUT);
+        digitalWrite(DHTPIN, HIGH);
+        delayMicroseconds(500);
+        digitalWrite(DHTPIN, LOW);
+        delayMicroseconds(20);
+        pinMode(DHTPIN, INPUT_PULLUP);
+        delayMicroseconds(100);
+        dht.begin();
+        intentosReinicioTotal++;
+      }
+
+      // NIVEL 3: Reinicio completo con power cycle (cada 30 segundos)
+      if(repetidasDHT >= 10 && (nowMs - ultimoReinicioCompletoDHT >= intervaloReinicioCompleto)) {
+        Serial.println(F("Reinicio COMPLETO DHT..."));
+        ultimoReinicioCompletoDHT = nowMs;
+        
+        // Power cycle agresivo
+        pinMode(DHTPIN, OUTPUT);
+        digitalWrite(DHTPIN, LOW);
+        delay(100);
+        wdt_reset();
+        digitalWrite(DHTPIN, HIGH);
+        delay(100);
+        wdt_reset();
+        
+        // Señal de inicio
+        pinMode(DHTPIN, INPUT_PULLUP);
+        delay(50);
+        pinMode(DHTPIN, OUTPUT);
+        digitalWrite(DHTPIN, LOW);
+        delay(20);
+        pinMode(DHTPIN, INPUT_PULLUP);
+        delay(500);
+        wdt_reset();
+        
+        dht.begin();
+        delay(2000);
+        wdt_reset();
+        
+        // Intentos post-reinicio
+        for(int i=0; i<3; i++) {
+          temp = dht.readTemperature();
+          hum = dht.readHumidity();
+          if(!isnan(temp) && !isnan(hum) && temp > -40 && temp < 80 && hum > 0 && hum <= 100) {
+            ultimaTemperatura = temp;
+            ultimaHumedad = hum;
+            repetidasDHT = 0;
+            intentosReinicioTotal = 0;
+            Serial.println(F("DHT recuperado tras reinicio completo!"));
+            return;
+          }
+          delay(500);
+          wdt_reset();
+        }
+      }
+    }
+  }
+}
+
+// =========================================
+// CALEFACTOR
+// =========================================
+void controlarCalefactor() {
+  // Log cada 10 segundos para debug
+  static unsigned long lastDebugCalefa = 0;
+  if(millis() - lastDebugCalefa >= 10000UL) {
+    lastDebugCalefa = millis();
+    Serial.print(F("CALEFA DEBUG - Luz:"));
+    Serial.print(lamparasEncendidas ? F("ON") : F("OFF"));
+    Serial.print(F(" T:"));
+    Serial.print(ultimaTemperatura);
+    Serial.print(F(" Estado:"));
+    Serial.println(calefactorEncendido ? F("ON") : F("OFF"));
+  }
+  
+  if(lamparasEncendidas) {
+    if(calefactorEncendido) {
+      digitalWrite(relayCalefactor, HIGH);
+      calefactorEncendido = false;
+      Serial.println(F("Calefactor OFF - luz encendida"));
+    }
+    return;
+  }
+  
+  if(isnan(ultimaTemperatura)) {
+    return;
+  }
+
+  // Lógica simple: ON si < 18°C, OFF si >= 21°C
+  if(!calefactorEncendido && ultimaTemperatura < temperaturaMin) {
+    digitalWrite(relayCalefactor, LOW);
+    calefactorEncendido = true;
+    Serial.print(F("Calefactor ON - Temp: "));
+    Serial.print(ultimaTemperatura);
+    Serial.print(F("°C < "));
+    Serial.print(temperaturaMin);
+    Serial.println(F("°C"));
+  }
+  else if(calefactorEncendido && ultimaTemperatura >= temperaturaApagarCalefactor) {
+    digitalWrite(relayCalefactor, HIGH);
+    calefactorEncendido = false;
+    Serial.print(F("Calefactor OFF - Temp alcanzada: "));
+    Serial.print(ultimaTemperatura);
+    Serial.println(F("°C"));
+  }
+}
+
+// =========================================
+// HUMIDIFICADOR
+// =========================================
+void controlarHumidificador() {
+  if(isnan(ultimaHumedad)) return;
+  if(ultimaHumedad < humedadMin) digitalWrite(relayHumificador, LOW);
+  else if(ultimaHumedad >= humedadOff) digitalWrite(relayHumificador, HIGH);
+}
+
+// =========================================
+// ALARMA Y RESET
+// =========================================
+void manejarAlarmasYReset() {
+  int valorMQ2 = analogRead(pinMQ2);
+  if(valorMQ2 > 300) digitalWrite(relayBocina, LOW);
+  if(digitalRead(pinReset) == LOW) {
+    digitalWrite(relayBocina, HIGH);
+    wdt_reset(); // Protección antes del delay
+    delay(100);
+  }
+}
+
+// =========================================
+// DISPLAY
+// =========================================
+void actualizarDisplay(bool rtcValid, DateTime now) {
+  // Timeout de seguridad para el LCD
+  unsigned long displayStart = millis();
+  
+  lcd.clear();
+  if(millis() - displayStart > 500) return; // Si clear() tarda más de 500ms, abortar
+  
+  lcd.setCursor(0, 0);
+
+  // Línea 1: H:60 T:20 HH:MM
+  lcd.print(F("H:"));
+  if(!isnan(ultimaHumedad)) lcd.print((int)ultimaHumedad);
+  else lcd.print(F("--"));
+  lcd.print(F(" T:"));
+  if(!isnan(ultimaTemperatura)) lcd.print((int)ultimaTemperatura);
+  else lcd.print(F("--"));
+  lcd.print(F(" "));
+  if(rtcValid) {
+    if(now.hour() < 10) lcd.print('0');
+    lcd.print(now.hour());
+    lcd.print(':');
+    if(now.minute() < 10) lcd.print('0');
+    lcd.print(now.minute());
+  } else {
+    lcd.print(F("--:--"));
+  }
+  
+  if(millis() - displayStart > 1000) return; // Si ya pasó 1 segundo, salir
+
+  // Línea 2: ON/OFF + hora cambio + restante
+  lcd.setCursor(0, 1);
+  if(rtcValid && timestampInicioCiclo > 0) {
+    uint32_t ahora = now.unixtime();
+    
+    // Si aún no llegó el primer encendido
+    if(ahora < timestampInicioCiclo) {
+      unsigned long falta = timestampInicioCiclo - ahora;
+      lcd.print(F("Espera -"));
+      lcd.print(falta / 3600);
+      lcd.print(F("h"));
+      lcd.print((falta % 3600) / 60);
+      lcd.print(F("m"));
+    } else {
+      unsigned long tiempoTranscurrido = ahora - timestampInicioCiclo;
+      unsigned long posicionEnCiclo = tiempoTranscurrido % duracionCiclo;
+      
+      if(lamparasEncendidas) {
+        lcd.print(F("ON "));
+        unsigned long tiempoRestante = duracionEncendido - posicionEnCiclo;
+        uint32_t timestampCambio = ahora + tiempoRestante;
+        DateTime horaCambio(timestampCambio);
+        if(horaCambio.hour() < 10) lcd.print('0');
+        lcd.print(horaCambio.hour());
+        lcd.print(':');
+        if(horaCambio.minute() < 10) lcd.print('0');
+        lcd.print(horaCambio.minute());
+        lcd.print(F(" -"));
+        lcd.print(tiempoRestante / 3600);
+        lcd.print(F("h"));
+      } else {
+        lcd.print(F("OFF "));
+        unsigned long tiempoRestante = duracionCiclo - posicionEnCiclo;
+        uint32_t timestampCambio = ahora + tiempoRestante;
+        DateTime horaCambio(timestampCambio);
+        if(horaCambio.hour() < 10) lcd.print('0');
+        lcd.print(horaCambio.hour());
+        lcd.print(':');
+        if(horaCambio.minute() < 10) lcd.print('0');
+        lcd.print(horaCambio.minute());
+        lcd.print(F(" -"));
+        lcd.print(tiempoRestante / 3600);
+        lcd.print(F("h"));
+      }
+    }
+  } else {
+    if(lamparasEncendidas) lcd.print(F("ON --:-- --h"));
+    else lcd.print(F("OFF --:-- --h"));
+  }
+}
